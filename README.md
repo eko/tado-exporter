@@ -2,7 +2,7 @@
 
 [![Push on branch](https://github.com/eko/tado-exporter/actions/workflows/master.yml/badge.svg)](https://github.com/eko/tado-exporter/actions/workflows/master.yml)
 
-This is a Prometheus exporter for [tado°](https://www.tado.com/) thermostatic handles.
+This is a Prometheus exporter for [tado°](https://www.tado.com/) thermostatic handles. Both tado° V3/V3+ and tado° X homes are supported, the generation is detected automatically.
 
 ![Grafana dashboard](https://raw.githubusercontent.com/eko/tado-exporter/master/misc/screenshot.jpg)
 
@@ -113,6 +113,8 @@ scrape_configs:
 | tado_sensor_temperature_value          | This represent the current temperature detected by sensor in a zone              |
 | tado_sensor_humidity_percentage        | This represent the current humidity % detected by sensor in a zone               |
 | tado_sensor_window_opened              | This represent whether an open window is detected (1.0) or not (0.0) in a zone   |
+| tado_zone_connection_state             | This represent whether a zone is connected (1.0) or not (0.0)                    |
+| tado_zone_overlay_active               | This represent whether a manual overlay is active (1.0) or the schedule is followed (0.0) in a zone |
 | weather_solar_intensity                | This represent the solar intensity % outside the house                           |
 | weather_outside_temperature            | This represent the temperature outside the house                                 |
 

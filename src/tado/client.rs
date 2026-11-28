@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 use lazy_static::lazy_static;
-use log::{error, info, warn};
+use log::{error, info};
 use reqwest;
 
 use super::error::AuthError;
@@ -174,6 +174,8 @@ impl Client {
             }
         }
 
+        // The generation is only cached once it is known: on a transient error,
+        // guessing would keep a tado° X home on the wrong API until a restart.
         if self.home_generation.is_none() {
             match self.home_info().await {
                 Ok(info) => {
@@ -182,11 +184,8 @@ impl Client {
                     self.home_generation = Some(generation);
                 }
                 Err(e) => {
-                    warn!(
-                        "unable to retrieve home generation ({}), defaulting to PreLineX",
-                        e
-                    );
-                    self.home_generation = Some(HomeGeneration::PreLineX);
+                    error!("unable to retrieve home generation: {}", e);
+                    return false;
                 }
             }
         }
@@ -233,7 +232,7 @@ impl Client {
             };
         }
 
-        // V3 / V3+ (PreLineX) flow
+        // V3 / V3+ (PreLineX) flow: retrieve home different zones
         let zones_response = match self.zones().await {
             Ok(resp) => resp,
             Err(e) => {
@@ -270,6 +269,7 @@ impl Client {
             return None;
         }
 
+        // retrieve weather state
         let weather_response = match self.weather().await {
             Ok(resp) => resp,
             Err(e) => {
@@ -336,57 +336,82 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::tado::model::{
         ActivityDataPointsHeatingPowerApiResponse, SensorDataPointsHumidityApiResponse,
         SensorDataPointsInsideTemperatureApiResponse, WeatherOutsideTemperatureApiResponse,
         WeatherSolarIntensityApiResponse, ZoneStateActivityDataPointsApiResponse,
-        ZoneStateLinkApiResponse, ZoneStateOpenWindowApiResponse,
+        ZoneStateApiResponse, ZoneStateLinkApiResponse, ZoneStateOpenWindowApiResponse,
         ZoneStateSensorDataPointsApiResponse, ZoneStateSettingApiResponse,
         ZoneStateSettingTemperatureApiResponse,
     };
-    use rstest::rstest;
+
+    use rstest::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    #[rstest(
-        response_str,
-        expected,
+    #[test]
+    fn test_new() {
+        let client = Client::new("client_id".to_string());
+
+        assert_eq!(client.client_id, "client_id");
+        assert_eq!(client.base_url, *BASE_URL);
+    }
+
+    #[test]
+    fn test_with_base_url() {
+        let client = Client::with_base_url(
+            "https://example.com".parse().unwrap(),
+            "client_id".to_string(),
+        );
+
+        assert_eq!(client.client_id, "client_id");
+        assert_eq!(client.base_url, "https://example.com".parse().unwrap());
+    }
+
+    #[rstest(response_str, expected,
         case(
-            r#"{
+            r#"
+            {
                 "solarIntensity": {
-                    "type": "PERCENTAGE",
-                    "percentage": 76.2,
-                    "timestamp": "2020-12-03T12:12:41.944Z"
+                  "type": "PERCENTAGE",
+                  "percentage": 18.3,
+                  "timestamp": "2022-09-03T17:43:41.088Z"
                 },
                 "outsideTemperature": {
-                    "celsius": 9.3,
-                    "fahrenheit": 48.74,
-                    "timestamp": "2020-12-03T12:12:41.944Z",
-                    "type": "TEMPERATURE",
-                    "precision": {
-                        "celsius": 0.01,
-                        "fahrenheit": 0.01
-                    }
+                  "celsius": 21.53,
+                  "fahrenheit": 70.75,
+                  "timestamp": "2022-09-03T17:43:41.088Z",
+                  "type": "TEMPERATURE",
+                  "precision": { "celsius": 0.01, "fahrenheit": 0.01 }
                 },
                 "weatherState": {
-                    "type": "WEATHER_STATE",
-                    "value": "CLOUDY_MOSTLY",
-                    "timestamp": "2020-12-03T12:12:41.944Z"
+                  "type": "WEATHER_STATE",
+                  "value": "CLOUDY_PARTLY",
+                  "timestamp": "2022-09-03T17:43:41.088Z"
                 }
-            }"#,
+              }
+            "#,
             WeatherApiResponse {
                 solarIntensity: WeatherSolarIntensityApiResponse {
-                    percentage: 76.2
+                    percentage: 18.3,
                 },
-                outsideTemperature: WeatherOutsideTemperatureApiResponse {
-                    celsius: 9.3,
-                    fahrenheit: 48.74
-                }
+                outsideTemperature: WeatherOutsideTemperatureApiResponse{
+                    celsius: 21.53,
+                    fahrenheit: 70.75
+                },
             }
         )
     )]
     #[actix_rt::test]
     async fn test_weather(response_str: &str, expected: WeatherApiResponse) {
+        /*
+        GIVEN an OSM client
+        WHEN calling the capabilities() function
+        THEN returns the sets of capablities and policies
+        */
+
+        // GIVEN
         let mock_server = MockServer::start().await;
 
         Mock::given(method("GET"))
@@ -398,14 +423,14 @@ mod tests {
         let client =
             Client::with_base_url(mock_server.uri().parse().unwrap(), "client_id".to_string());
 
+        // WHEN
         let actual = client.weather().await.unwrap();
 
+        // THEN
         assert_eq!(actual, expected);
     }
 
-    #[rstest(
-        response_str,
-        expected,
+    #[rstest(response_str, expected,
         case(
             r#"{
                 "setting":{
@@ -529,6 +554,8 @@ mod tests {
                 }
             }
         ),
+        // A hot water zone has no sensor and no activity data, and it has no
+        // temperature when it is turned off.
         case(
             r#"{
                 "setting":{
@@ -561,6 +588,13 @@ mod tests {
     )]
     #[actix_rt::test]
     async fn test_zone_state(response_str: &str, expected: ZoneStateApiResponse) {
+        /*
+        GIVEN an OSM client
+        WHEN calling the zone_state() function
+        THEN returns the zone state
+        */
+
+        // GIVEN
         let mock_server = MockServer::start().await;
 
         Mock::given(method("GET"))
@@ -572,8 +606,10 @@ mod tests {
         let mut client =
             Client::with_base_url(mock_server.uri().parse().unwrap(), "client_id".to_string());
 
+        // WHEN
         let actual = client.zone_state(0).await.unwrap();
 
+        // THEN
         assert_eq!(actual, expected);
     }
 
@@ -749,5 +785,32 @@ mod tests {
         assert_eq!(zones.len(), 1);
         assert_eq!(zones[0].name, "Hall");
         assert_eq!(zones[0].state_response.setting.deviceType, "HEATING");
+    }
+
+    #[actix_rt::test]
+    async fn test_home_generation_not_cached_on_error() {
+        let mock_v2 = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v2/me"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(r#"{"homes":[{"id":3003}]}"#, "application/json"),
+            )
+            .mount(&mock_v2)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v2/homes/3003"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&mock_v2)
+            .await;
+
+        let mut client =
+            Client::with_base_url(mock_v2.uri().parse().unwrap(), "client_id".to_string());
+
+        // A transient error must not lock the home into a guessed generation.
+        assert!(client.retrieve_zones().await.is_empty());
+        assert_eq!(client.home_generation, None);
     }
 }
