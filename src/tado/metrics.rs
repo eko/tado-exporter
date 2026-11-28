@@ -62,6 +62,18 @@ lazy_static! {
         &["zone", "type"]
     )
     .unwrap();
+    pub static ref ZONE_CONNECTION_STATE: GaugeVec = register_gauge_vec!(
+        "tado_zone_connection_state",
+        "1 if the zone is connected/online, 0 otherwise.",
+        &["zone", "type"]
+    )
+    .unwrap();
+    pub static ref ZONE_OVERLAY_ACTIVE: GaugeVec = register_gauge_vec!(
+        "tado_zone_overlay_active",
+        "1 if manual control/overlay is active in a specific zone, 0 if following schedule.",
+        &["zone", "type"]
+    )
+    .unwrap();
 }
 
 pub fn set_zones(zones: Vec<ZoneStateResponse>) {
@@ -149,6 +161,28 @@ pub fn set_zones(zones: Vec<ZoneStateResponse>) {
                 .with_label_values(&[zone.name.as_str(), device_type.as_str()])
                 .set(0.0);
         }
+
+        // zone connection state (tado° X reports CONNECTED, V3 reports ONLINE)
+        if let Some(link) = zone.state_response.link {
+            let connected = if link.state == "ONLINE" || link.state == "CONNECTED" {
+                1.0
+            } else {
+                0.0
+            };
+            ZONE_CONNECTION_STATE
+                .with_label_values(&[zone.name.as_str(), device_type.as_str()])
+                .set(connected);
+        }
+
+        // manual overlay state
+        let overlay_active = if zone.state_response.overlayType.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        ZONE_OVERLAY_ACTIVE
+            .with_label_values(&[zone.name.as_str(), device_type.as_str()])
+            .set(overlay_active);
 
         // sensor temperature
         if let Some(inside_temperature) = zone.state_response.sensorDataPoints.insideTemperature {
@@ -281,7 +315,7 @@ pub async fn renderer(_req: Request<Body>) -> Result<Response<Body>, Infallible>
 mod tests {
     use crate::tado::model::{
         WeatherOutsideTemperatureApiResponse, WeatherSolarIntensityApiResponse,
-        ZoneStateActivityDataPointsApiResponse, ZoneStateApiResponse,
+        ZoneStateActivityDataPointsApiResponse, ZoneStateApiResponse, ZoneStateLinkApiResponse,
         ZoneStateSensorDataPointsApiResponse, ZoneStateSettingApiResponse,
         ZoneStateSettingTemperatureApiResponse,
     };
@@ -316,6 +350,10 @@ mod tests {
                     humidity: None,
                 },
                 openWindow: None,
+                link: Some(ZoneStateLinkApiResponse {
+                    state: "ONLINE".to_string(),
+                }),
+                overlayType: None,
             },
         }
     }
@@ -341,6 +379,18 @@ mod tests {
                 .with_label_values(&["Boiler", "HOT_WATER"])
                 .get(),
             1.0
+        );
+        assert_eq!(
+            ZONE_CONNECTION_STATE
+                .with_label_values(&["Boiler", "HOT_WATER"])
+                .get(),
+            1.0
+        );
+        assert_eq!(
+            ZONE_OVERLAY_ACTIVE
+                .with_label_values(&["Boiler", "HOT_WATER"])
+                .get(),
+            0.0
         );
         assert_eq!(setting_temperature_series(), 2);
 
