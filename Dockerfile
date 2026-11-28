@@ -43,7 +43,7 @@ RUN touch src/main.rs && \
     cp /build/${TARGET}/release/tado-exporter /tado-exporter && \
     rm -rf /build
 
-FROM --platform=$TARGETPLATFORM debian:bookworm-slim
+FROM debian:bookworm-slim
 LABEL name="tado-exporter"
 
 RUN apt-get update && \
