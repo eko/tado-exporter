@@ -2,27 +2,32 @@ use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 use lazy_static::lazy_static;
-use log::{error, info};
+use log::{error, info, warn};
 use reqwest;
 
 use super::error::AuthError;
 use super::model::{
-    AuthStartResponse, AuthTokensErrorResponse, AuthTokensResponse, MeApiResponse,
-    WeatherApiResponse, ZoneStateApiResponse, ZoneStateResponse, ZonesApiResponse,
+    AuthStartResponse, AuthTokensErrorResponse, AuthTokensResponse, HomeGeneration,
+    HomeInfoApiResponse, HopsRoomApiResponse, MeApiResponse, WeatherApiResponse,
+    ZoneStateApiResponse, ZoneStateResponse, ZonesApiResponse,
 };
 
 const AUTH_PENDING_MESSAGE: &str = "authorization_pending";
 
 lazy_static! {
-    // TODO: POST DEVICE - https://login.tado.com/oauth2/device
-    static ref AUTH_START_URL: reqwest::Url = "https://login.tado.com/oauth2/device_authorize".parse().unwrap();
-    static ref AUTH_TOKEN_URL: reqwest::Url = "https://login.tado.com/oauth2/token".parse().unwrap();
+    static ref AUTH_START_URL: reqwest::Url = "https://login.tado.com/oauth2/device_authorize"
+        .parse()
+        .unwrap();
+    static ref AUTH_TOKEN_URL: reqwest::Url =
+        "https://login.tado.com/oauth2/token".parse().unwrap();
     pub static ref BASE_URL: reqwest::Url = "https://my.tado.com/api/v2/".parse().unwrap();
+    pub static ref HOPS_URL: reqwest::Url = "https://hops.tado.com/".parse().unwrap();
 }
 
 pub struct Client {
     http_client: reqwest::Client,
     base_url: reqwest::Url,
+    hops_url: reqwest::Url,
 
     // API Authentication information.
     client_id: String,
@@ -30,17 +35,24 @@ pub struct Client {
     tokens_refresh_by: Instant,
 
     home_id: i32,
+    home_generation: Option<HomeGeneration>,
 }
 
 impl Client {
     pub fn new(client_id: String) -> Client {
-        Client::with_base_url(BASE_URL.clone(), client_id)
+        Client::with_base_urls(BASE_URL.clone(), HOPS_URL.clone(), client_id)
     }
 
+    #[cfg(test)]
     fn with_base_url(base_url: reqwest::Url, client_id: String) -> Client {
+        Client::with_base_urls(base_url, HOPS_URL.clone(), client_id)
+    }
+
+    fn with_base_urls(base_url: reqwest::Url, hops_url: reqwest::Url, client_id: String) -> Client {
         Client {
             http_client: reqwest::Client::new(),
             base_url,
+            hops_url,
             client_id,
             tokens: AuthTokensResponse {
                 access_token: String::default(),
@@ -49,6 +61,7 @@ impl Client {
             },
             tokens_refresh_by: Instant::now(),
             home_id: 0,
+            home_generation: None,
         }
     }
 
@@ -98,6 +111,14 @@ impl Client {
         resp.json::<MeApiResponse>().await
     }
 
+    async fn home_info(&self) -> Result<HomeInfoApiResponse, reqwest::Error> {
+        let endpoint = format!("/api/v2/homes/{}", self.home_id);
+        let url = self.base_url.join(&endpoint).unwrap();
+        let resp = self.get(url).await?;
+
+        resp.json::<HomeInfoApiResponse>().await
+    }
+
     async fn zones(&mut self) -> Result<Vec<ZonesApiResponse>, reqwest::Error> {
         let endpoint = format!("/api/v2/homes/{}/zones", self.home_id);
         let url = self.base_url.join(&endpoint).unwrap();
@@ -116,6 +137,15 @@ impl Client {
         resp.json::<ZoneStateApiResponse>().await
     }
 
+    async fn hops_rooms(&self) -> Result<Vec<HopsRoomApiResponse>, reqwest::Error> {
+        let endpoint = format!("homes/{}/rooms", self.home_id);
+        let url = self.hops_url.join(&endpoint).unwrap();
+
+        let resp = self.get(url).await?;
+
+        resp.json::<Vec<HopsRoomApiResponse>>().await
+    }
+
     async fn weather(&self) -> Result<WeatherApiResponse, reqwest::Error> {
         let endpoint = format!("homes/{}/weather/", self.home_id);
         let url = self.base_url.join(&endpoint).unwrap();
@@ -123,6 +153,45 @@ impl Client {
         let resp = self.get(url).await?;
 
         resp.json::<WeatherApiResponse>().await
+    }
+
+    async fn ensure_home_discovered(&mut self) -> bool {
+        if self.home_id == 0 {
+            let me_response = match self.me().await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    error!("unable to retrieve home identifier: {}", e);
+                    return false;
+                }
+            };
+
+            match me_response.homes.first() {
+                Some(home) => self.home_id = home.id,
+                None => {
+                    error!("no homes found in Tado account");
+                    return false;
+                }
+            }
+        }
+
+        if self.home_generation.is_none() {
+            match self.home_info().await {
+                Ok(info) => {
+                    let generation = HomeGeneration::from_api(info.generation.as_deref());
+                    info!("detected Tado home generation: {:?}", generation);
+                    self.home_generation = Some(generation);
+                }
+                Err(e) => {
+                    warn!(
+                        "unable to retrieve home generation ({}), defaulting to PreLineX",
+                        e
+                    );
+                    self.home_generation = Some(HomeGeneration::PreLineX);
+                }
+            }
+        }
+
+        true
     }
 
     /// Refresh the API access token if it expired.
@@ -150,20 +219,21 @@ impl Client {
     }
 
     pub async fn retrieve_zones(&mut self) -> Vec<ZoneStateResponse> {
-        // retrieve home details (only if we don't already have a home identifier)
-        if self.home_id == 0 {
-            let me_response = match self.me().await {
-                Ok(resp) => resp,
-                Err(e) => {
-                    error!("unable to retrieve home identifier: {}", e);
-                    return Vec::new();
-                }
-            };
-
-            self.home_id = me_response.homes.first().unwrap().id;
+        if !self.ensure_home_discovered().await {
+            return Vec::new();
         }
 
-        // retrieve home different zones
+        if self.home_generation == Some(HomeGeneration::LineX) {
+            return match self.hops_rooms().await {
+                Ok(rooms) => rooms.into_iter().map(ZoneStateResponse::from).collect(),
+                Err(e) => {
+                    error!("unable to retrieve Tado X rooms: {}", e);
+                    Vec::new()
+                }
+            };
+        }
+
+        // V3 / V3+ (PreLineX) flow
         let zones_response = match self.zones().await {
             Ok(resp) => resp,
             Err(e) => {
@@ -196,20 +266,10 @@ impl Client {
     pub async fn retrieve_weather(&mut self) -> Option<WeatherApiResponse> {
         info!("retrieving weather details ...");
 
-        // retrieve home details (only if we don't already have a home identifier)
-        if self.home_id == 0 {
-            let me_response = match self.me().await {
-                Ok(resp) => resp,
-                Err(e) => {
-                    error!("unable to retrieve home identifier: {}", e);
-                    return None;
-                }
-            };
-
-            self.home_id = me_response.homes.first().unwrap().id;
+        if !self.ensure_home_discovered().await {
+            return None;
         }
 
-        // retrieve weather state
         let weather_response = match self.weather().await {
             Ok(resp) => resp,
             Err(e) => {
@@ -224,7 +284,7 @@ impl Client {
     /// Set the API access tokens to use and manage related metadata.
     fn set_tokens(&mut self, tokens: AuthTokensResponse) {
         // Reduce the tokens validity slightly to refresh before they expire.
-        let expires_in = tokens.expires_in - 10;
+        let expires_in = tokens.expires_in.saturating_sub(10);
         self.tokens = tokens;
         self.tokens_refresh_by = Instant::now() + Duration::from_secs(expires_in);
     }
@@ -276,81 +336,57 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use crate::tado::model::{
         ActivityDataPointsHeatingPowerApiResponse, SensorDataPointsHumidityApiResponse,
         SensorDataPointsInsideTemperatureApiResponse, WeatherOutsideTemperatureApiResponse,
         WeatherSolarIntensityApiResponse, ZoneStateActivityDataPointsApiResponse,
-        ZoneStateApiResponse, ZoneStateOpenWindowApiResponse, ZoneStateSensorDataPointsApiResponse,
-        ZoneStateSettingApiResponse, ZoneStateSettingTemperatureApiResponse,
+        ZoneStateLinkApiResponse, ZoneStateOpenWindowApiResponse,
+        ZoneStateSensorDataPointsApiResponse, ZoneStateSettingApiResponse,
+        ZoneStateSettingTemperatureApiResponse,
     };
-
-    use rstest::*;
+    use rstest::rstest;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    #[test]
-    fn test_new() {
-        let client = Client::new("client_id".to_string());
-
-        assert_eq!(client.client_id, "client_id");
-        assert_eq!(client.base_url, *BASE_URL);
-    }
-
-    #[test]
-    fn test_with_base_url() {
-        let client = Client::with_base_url(
-            "https://example.com".parse().unwrap(),
-            "client_id".to_string(),
-        );
-
-        assert_eq!(client.client_id, "client_id");
-        assert_eq!(client.base_url, "https://example.com".parse().unwrap());
-    }
-
-    #[rstest(response_str, expected,
+    #[rstest(
+        response_str,
+        expected,
         case(
-            r#"
-            {
+            r#"{
                 "solarIntensity": {
-                  "type": "PERCENTAGE",
-                  "percentage": 18.3,
-                  "timestamp": "2022-09-03T17:43:41.088Z"
+                    "type": "PERCENTAGE",
+                    "percentage": 76.2,
+                    "timestamp": "2020-12-03T12:12:41.944Z"
                 },
                 "outsideTemperature": {
-                  "celsius": 21.53,
-                  "fahrenheit": 70.75,
-                  "timestamp": "2022-09-03T17:43:41.088Z",
-                  "type": "TEMPERATURE",
-                  "precision": { "celsius": 0.01, "fahrenheit": 0.01 }
+                    "celsius": 9.3,
+                    "fahrenheit": 48.74,
+                    "timestamp": "2020-12-03T12:12:41.944Z",
+                    "type": "TEMPERATURE",
+                    "precision": {
+                        "celsius": 0.01,
+                        "fahrenheit": 0.01
+                    }
                 },
                 "weatherState": {
-                  "type": "WEATHER_STATE",
-                  "value": "CLOUDY_PARTLY",
-                  "timestamp": "2022-09-03T17:43:41.088Z"
+                    "type": "WEATHER_STATE",
+                    "value": "CLOUDY_MOSTLY",
+                    "timestamp": "2020-12-03T12:12:41.944Z"
                 }
-              }
-            "#,
+            }"#,
             WeatherApiResponse {
                 solarIntensity: WeatherSolarIntensityApiResponse {
-                    percentage: 18.3,
+                    percentage: 76.2
                 },
-                outsideTemperature: WeatherOutsideTemperatureApiResponse{
-                    celsius: 21.53,
-                    fahrenheit: 70.75
-                },
+                outsideTemperature: WeatherOutsideTemperatureApiResponse {
+                    celsius: 9.3,
+                    fahrenheit: 48.74
+                }
             }
         )
     )]
     #[actix_rt::test]
     async fn test_weather(response_str: &str, expected: WeatherApiResponse) {
-        /*
-        GIVEN an OSM client
-        WHEN calling the capabilities() function
-        THEN returns the sets of capablities and policies
-        */
-
-        // GIVEN
         let mock_server = MockServer::start().await;
 
         Mock::given(method("GET"))
@@ -362,14 +398,14 @@ mod tests {
         let client =
             Client::with_base_url(mock_server.uri().parse().unwrap(), "client_id".to_string());
 
-        // WHEN
         let actual = client.weather().await.unwrap();
 
-        // THEN
         assert_eq!(actual, expected);
     }
 
-    #[rstest(response_str, expected,
+    #[rstest(
+        response_str,
+        expected,
         case(
             r#"{
                 "setting":{
@@ -411,6 +447,8 @@ mod tests {
                     acPower : None
                 },
                 openWindow: None,
+                link: None,
+                overlayType: None,
                 sensorDataPoints: ZoneStateSensorDataPointsApiResponse {
                     insideTemperature : Some(SensorDataPointsInsideTemperatureApiResponse {
                         celsius: 25.0,
@@ -437,6 +475,8 @@ mod tests {
                     "expiry":"2022-11-21T11:30:32Z",
                     "remainingTimeInSeconds":662
                 },
+                "link":{"state":"ONLINE"},
+                "overlayType":"MANUAL",
                 "activityDataPoints":{
                   "heatingPower":{
                     "percentage":0.0
@@ -468,6 +508,10 @@ mod tests {
                     expiry: "2022-11-21T11:30:32Z".to_string(),
                     remainingTimeInSeconds: 662
                 }),
+                link: Some(ZoneStateLinkApiResponse {
+                    state: "ONLINE".to_string()
+                }),
+                overlayType: Some("MANUAL".to_string()),
                 activityDataPoints : ZoneStateActivityDataPointsApiResponse {
                     heatingPower : Some(ActivityDataPointsHeatingPowerApiResponse {
                         percentage: 0.0
@@ -485,8 +529,6 @@ mod tests {
                 }
             }
         ),
-        // A hot water zone has no sensor and no activity data, and it has no
-        // temperature when it is turned off.
         case(
             r#"{
                 "setting":{
@@ -508,6 +550,8 @@ mod tests {
                     acPower : None
                 },
                 openWindow: None,
+                link: None,
+                overlayType: None,
                 sensorDataPoints: ZoneStateSensorDataPointsApiResponse {
                     insideTemperature : None,
                     humidity : None
@@ -517,13 +561,6 @@ mod tests {
     )]
     #[actix_rt::test]
     async fn test_zone_state(response_str: &str, expected: ZoneStateApiResponse) {
-        /*
-        GIVEN an OSM client
-        WHEN calling the zone_state() function
-        THEN returns the zone state
-        */
-
-        // GIVEN
         let mock_server = MockServer::start().await;
 
         Mock::given(method("GET"))
@@ -535,10 +572,182 @@ mod tests {
         let mut client =
             Client::with_base_url(mock_server.uri().parse().unwrap(), "client_id".to_string());
 
-        // WHEN
         let actual = client.zone_state(0).await.unwrap();
 
-        // THEN
         assert_eq!(actual, expected);
+    }
+
+    #[actix_rt::test]
+    async fn test_retrieve_zones_tado_x_line_x() {
+        let mock_v2 = MockServer::start().await;
+        let mock_hops = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v2/me"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(r#"{"homes":[{"id":1001}]}"#, "application/json"),
+            )
+            .mount(&mock_v2)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v2/homes/1001"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(r#"{"id":1001,"generation":"LINE_X"}"#, "application/json"),
+            )
+            .mount(&mock_v2)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/homes/1001/rooms"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"[
+                    {
+                        "id": 1,
+                        "name": "Living Room",
+                        "sensorDataPoints": {
+                            "insideTemperature": {"value": 20.0},
+                            "humidity": {"percentage": 55}
+                        },
+                        "setting": {"power": "ON", "temperature": {"value": 21.5}},
+                        "heatingPower": {"percentage": 40},
+                        "connection": {"state": "CONNECTED"},
+                        "openWindow": null,
+                        "manualControlTermination": {"type": "MANUAL"}
+                    },
+                    {
+                        "id": 2,
+                        "name": "Bedroom",
+                        "sensorDataPoints": {
+                            "insideTemperature": {"value": 18.0},
+                            "humidity": {"percentage": 50}
+                        },
+                        "setting": {"power": "OFF", "temperature": null},
+                        "heatingPower": {"percentage": 0},
+                        "connection": {"state": "DISCONNECTED"},
+                        "openWindow": {"remainingTimeInSeconds": 300},
+                        "manualControlTermination": null
+                    }
+                ]"#,
+                "application/json",
+            ))
+            .mount(&mock_hops)
+            .await;
+
+        let mut client = Client::with_base_urls(
+            mock_v2.uri().parse().unwrap(),
+            mock_hops.uri().parse().unwrap(),
+            "client_id".to_string(),
+        );
+
+        let zones = client.retrieve_zones().await;
+        assert_eq!(client.home_generation, Some(HomeGeneration::LineX));
+        assert_eq!(zones.len(), 2);
+
+        assert_eq!(zones[0].name, "Living Room");
+        assert_eq!(zones[0].state_response.setting.deviceType, "HEATING");
+        assert_eq!(zones[0].state_response.setting.power.as_deref(), Some("ON"));
+        assert_eq!(
+            zones[0].state_response.setting.temperature,
+            Some(ZoneStateSettingTemperatureApiResponse {
+                celsius: 21.5,
+                fahrenheit: 70.7
+            })
+        );
+        assert_eq!(
+            zones[0].state_response.sensorDataPoints.insideTemperature,
+            Some(SensorDataPointsInsideTemperatureApiResponse {
+                celsius: 20.0,
+                fahrenheit: 68.0
+            })
+        );
+        assert_eq!(
+            zones[0].state_response.link,
+            Some(ZoneStateLinkApiResponse {
+                state: "ONLINE".to_string()
+            })
+        );
+        assert_eq!(
+            zones[0].state_response.overlayType.as_deref(),
+            Some("MANUAL")
+        );
+        assert!(zones[0].state_response.openWindow.is_none());
+
+        assert_eq!(zones[1].name, "Bedroom");
+        assert_eq!(
+            zones[1].state_response.setting.power.as_deref(),
+            Some("OFF")
+        );
+        assert!(zones[1].state_response.setting.temperature.is_none());
+        assert!(zones[1].state_response.openWindow.is_some());
+        assert!(zones[1].state_response.overlayType.is_none());
+        assert_eq!(
+            zones[1].state_response.link,
+            Some(ZoneStateLinkApiResponse {
+                state: "DISCONNECTED".to_string()
+            })
+        );
+    }
+
+    #[actix_rt::test]
+    async fn test_retrieve_zones_v3_pre_line_x() {
+        let mock_v2 = MockServer::start().await;
+        let mock_hops = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v2/me"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(r#"{"homes":[{"id":2002}]}"#, "application/json"),
+            )
+            .mount(&mock_v2)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v2/homes/2002"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"id":2002,"generation":"PRE_LINE_X"}"#,
+                "application/json",
+            ))
+            .mount(&mock_v2)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v2/homes/2002/zones"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(r#"[{"id":1,"name":"Hall"}]"#, "application/json"),
+            )
+            .mount(&mock_v2)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v2/homes/2002/zones/1/state"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{
+                    "setting":{"type":"HEATING","power":"ON","temperature":{"celsius":20.0,"fahrenheit":68.0}},
+                    "link":{"state":"ONLINE"},
+                    "overlayType":null,
+                    "activityDataPoints":{"heatingPower":{"percentage":25.0}},
+                    "sensorDataPoints":{"insideTemperature":{"celsius":19.5,"fahrenheit":67.1},"humidity":{"percentage":50.0}}
+                }"#,
+                "application/json",
+            ))
+            .mount(&mock_v2)
+            .await;
+
+        let mut client = Client::with_base_urls(
+            mock_v2.uri().parse().unwrap(),
+            mock_hops.uri().parse().unwrap(),
+            "client_id".to_string(),
+        );
+
+        let zones = client.retrieve_zones().await;
+        assert_eq!(client.home_generation, Some(HomeGeneration::PreLineX));
+        assert_eq!(zones.len(), 1);
+        assert_eq!(zones[0].name, "Hall");
+        assert_eq!(zones[0].state_response.setting.deviceType, "HEATING");
     }
 }

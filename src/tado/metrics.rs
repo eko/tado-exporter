@@ -62,6 +62,18 @@ lazy_static! {
         &["zone", "type"]
     )
     .unwrap();
+    pub static ref ZONE_CONNECTION_STATE: GaugeVec = register_gauge_vec!(
+        "tado_zone_connection_state",
+        "1 if the zone is connected/online, 0 otherwise.",
+        &["zone", "type"]
+    )
+    .unwrap();
+    pub static ref ZONE_OVERLAY_ACTIVE: GaugeVec = register_gauge_vec!(
+        "tado_zone_overlay_active",
+        "1 if manual control/overlay is active in a specific zone, 0 if following schedule.",
+        &["zone", "type"]
+    )
+    .unwrap();
 }
 
 pub fn set_zones(zones: Vec<ZoneStateResponse>) {
@@ -84,7 +96,6 @@ pub fn set_zones(zones: Vec<ZoneStateResponse>) {
         // zone's heating mode is turned off. Its series are then removed:
         // keeping them would expose the last temperature set as still active.
         if let Some(setting_temperature) = zone.state_response.setting.temperature {
-            // setting temperature
             let value: f64 = setting_temperature.celsius;
             SETTING_TEMPERATURE
                 .with_label_values(&[zone.name.as_str(), device_type.as_str(), "celsius"])
@@ -108,7 +119,6 @@ pub fn set_zones(zones: Vec<ZoneStateResponse>) {
             );
         } else {
             for unit in ["celsius", "fahrenheit"] {
-                // An error only means that the series does not exist yet.
                 let _ = SETTING_TEMPERATURE.remove_label_values(&[
                     zone.name.as_str(),
                     device_type.as_str(),
@@ -127,7 +137,7 @@ pub fn set_zones(zones: Vec<ZoneStateResponse>) {
             );
         }
 
-        // If openWindowDetected is not None, this means that a window is open.
+        // Window open state
         if zone.state_response.openWindow.is_some() {
             info!(
                 "-> {} ({}) -> window opened: {}",
@@ -150,9 +160,30 @@ pub fn set_zones(zones: Vec<ZoneStateResponse>) {
                 .set(0.0);
         }
 
+        // Zone connection state
+        if let Some(link) = zone.state_response.link {
+            let connected = if link.state == "ONLINE" || link.state == "CONNECTED" {
+                1.0
+            } else {
+                0.0
+            };
+            ZONE_CONNECTION_STATE
+                .with_label_values(&[zone.name.as_str(), device_type.as_str()])
+                .set(connected);
+        }
+
+        // Manual overlay state
+        let overlay_active = if zone.state_response.overlayType.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        ZONE_OVERLAY_ACTIVE
+            .with_label_values(&[zone.name.as_str(), device_type.as_str()])
+            .set(overlay_active);
+
         // sensor temperature
         if let Some(inside_temperature) = zone.state_response.sensorDataPoints.insideTemperature {
-            // celsius
             let value: f64 = inside_temperature.celsius;
             SENSOR_TEMPERATURE
                 .with_label_values(&[zone.name.as_str(), device_type.as_str(), "celsius"])
@@ -164,7 +195,6 @@ pub fn set_zones(zones: Vec<ZoneStateResponse>) {
                 value
             );
 
-            // fahrenheit
             let value: f64 = inside_temperature.fahrenheit;
             SENSOR_TEMPERATURE
                 .with_label_values(&[zone.name.as_str(), device_type.as_str(), "fahrenheit"])
@@ -228,7 +258,6 @@ pub fn set_zones(zones: Vec<ZoneStateResponse>) {
 
 pub fn set_weather(weather_response: Option<WeatherApiResponse>) {
     if let Some(weather) = weather_response {
-        // setting solar intensity
         let solar_intensity_percentage = weather.solarIntensity.percentage;
 
         WEATHER_SOLAR_INTENSITY
@@ -239,7 +268,6 @@ pub fn set_weather(weather_response: Option<WeatherApiResponse>) {
             solar_intensity_percentage
         );
 
-        // setting outside temperature
         let outside_temperature_celsius = weather.outsideTemperature.celsius;
         let outside_temperature_fahrenheit = weather.outsideTemperature.fahrenheit;
 
@@ -281,7 +309,7 @@ pub async fn renderer(_req: Request<Body>) -> Result<Response<Body>, Infallible>
 mod tests {
     use crate::tado::model::{
         WeatherOutsideTemperatureApiResponse, WeatherSolarIntensityApiResponse,
-        ZoneStateActivityDataPointsApiResponse, ZoneStateApiResponse,
+        ZoneStateActivityDataPointsApiResponse, ZoneStateApiResponse, ZoneStateLinkApiResponse,
         ZoneStateSensorDataPointsApiResponse, ZoneStateSettingApiResponse,
         ZoneStateSettingTemperatureApiResponse,
     };
@@ -316,6 +344,10 @@ mod tests {
                     humidity: None,
                 },
                 openWindow: None,
+                link: Some(ZoneStateLinkApiResponse {
+                    state: "ONLINE".to_string(),
+                }),
+                overlayType: None,
             },
         }
     }
@@ -331,7 +363,6 @@ mod tests {
                 .count()
         };
 
-        // A zone that was never on has no series to remove.
         set_zones(vec![zone("Boiler", "OFF", None)]);
         assert_eq!(setting_temperature_series(), 0);
 
@@ -341,6 +372,18 @@ mod tests {
                 .with_label_values(&["Boiler", "HOT_WATER"])
                 .get(),
             1.0
+        );
+        assert_eq!(
+            ZONE_CONNECTION_STATE
+                .with_label_values(&["Boiler", "HOT_WATER"])
+                .get(),
+            1.0
+        );
+        assert_eq!(
+            ZONE_OVERLAY_ACTIVE
+                .with_label_values(&["Boiler", "HOT_WATER"])
+                .get(),
+            0.0
         );
         assert_eq!(setting_temperature_series(), 2);
 
@@ -354,25 +397,11 @@ mod tests {
         assert_eq!(setting_temperature_series(), 0);
     }
 
-    // The Prometheus registry is global: both scenarios live in a single test so
-    // that they cannot race when the test harness runs on several threads.
     #[test]
     fn test_set_weather() {
-        /*
-        GIVEN no weather response
-        WHEN set_weather is called
-        THEN the metrics are not set
-        */
         set_weather(None);
         assert_eq!(weather_metrics().len(), 0);
 
-        /*
-        GIVEN a weather response
-        WHEN set_weather is called
-        THEN the metrics are set
-        */
-
-        // GIVEN
         let weather_response = WeatherApiResponse {
             solarIntensity: WeatherSolarIntensityApiResponse { percentage: 100.0 },
             outsideTemperature: WeatherOutsideTemperatureApiResponse {
@@ -381,20 +410,15 @@ mod tests {
             },
         };
 
-        // WHEN
         set_weather(Some(weather_response));
 
-        // THEN
-        // Check metrics
         let metrics = weather_metrics();
 
         assert_eq!(metrics.len(), 2);
         assert_eq!(metrics[0].name(), "weather_outside_temperature");
         assert_eq!(metrics[1].name(), "weather_solar_intensity");
 
-        // Check outside temperature metric
         let outside_temperature_metric = metrics[0].get_metric();
-
         assert_eq!(outside_temperature_metric.len(), 2);
 
         let outside_temp_celsius = &outside_temperature_metric[0];
@@ -409,9 +433,7 @@ mod tests {
         assert_eq!(outside_temp_fahrenheit.get_label()[0].value(), "fahrenheit");
         assert_eq!(outside_temp_fahrenheit.get_gauge().value(), 68.0);
 
-        // Check solar intensity metric
         let solar_intensity_metric = metrics[1].get_metric();
-
         assert_eq!(solar_intensity_metric.len(), 1);
         assert_eq!(solar_intensity_metric[0].get_gauge().value(), 100.0);
     }
