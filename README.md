@@ -105,6 +105,11 @@ scrape_configs:
 | EXPORTER_CLIENT_ID     | Optional. This represent the OAuth2 client ID used to authenticate, default value should be kept |
 | EXPORTER_TICKER        | Optional (default: 10). This represent the number of seconds the exporter will look for new data |
 | EXPORTER_TOKEN_FILE    | Optional. Path of a file to persist the OAuth2 tokens across restarts, kept in memory only when unset |
+| EXPORTER_COLLECT_WEATHER     | Optional (default: true). Collect the weather metrics (+1 API request per tick) |
+| EXPORTER_COLLECT_PRESENCE    | Optional (default: false). Collect the home presence (+1 API request per tick). It reveals when nobody is home: do not expose the exporter publicly |
+| EXPORTER_COLLECT_DEVICES     | Optional (default: false). Collect the devices battery and connection state (+1 API request per tick) |
+| EXPORTER_COLLECT_AIR_COMFORT | Optional (default: false). Collect the air comfort levels, V3/V3+ only (+1 API request per tick) |
+| EXPORTER_COLLECT_RATELIMIT   | Optional (default: false). Expose the remaining daily API requests, read from the responses (no extra request) |
 | RUST_LOG               | Optional (default: info). This describes the log level (see https://docs.rs/env_logger/)         |
 
 ## Available Prometheus metrics
@@ -120,8 +125,16 @@ scrape_configs:
 | tado_sensor_window_opened              | This represent whether an open window is detected (1.0) or not (0.0) in a zone   |
 | tado_zone_connection_state             | This represent whether a zone is connected (1.0) or not (0.0)                    |
 | tado_zone_overlay_active               | This represent whether a manual overlay is active (1.0) or the schedule is followed (0.0) in a zone |
-| weather_solar_intensity                | This represent the solar intensity % outside the house                           |
-| weather_outside_temperature            | This represent the temperature outside the house                                 |
+| tado_home_presence                     | This represent whether the home presence is HOME (1.0) or AWAY (0.0), with `EXPORTER_COLLECT_PRESENCE` |
+| tado_home_presence_locked              | This represent whether the home presence is manually locked (1.0) or not (0.0), with `EXPORTER_COLLECT_PRESENCE` |
+| tado_device_battery_low                | This represent whether the battery of a device is low (1.0) or not (0.0), with `EXPORTER_COLLECT_DEVICES` |
+| tado_device_connected                  | This represent whether a device is connected (1.0) or not (0.0), with `EXPORTER_COLLECT_DEVICES` |
+| tado_device_temperature_offset_celsius | This represent the temperature offset of a device, tado° X only, with `EXPORTER_COLLECT_DEVICES` |
+| tado_air_comfort_temperature_level     | This represent the comfort temperature level of a zone (-1 = COLD, 0 = COMFY, 1 = WARM), with `EXPORTER_COLLECT_AIR_COMFORT` |
+| tado_air_comfort_humidity_level        | This represent the comfort humidity level of a zone (-1 = DRY, 0 = COMFY, 1 = HUMID), with `EXPORTER_COLLECT_AIR_COMFORT` |
+| tado_api_ratelimit_remaining           | This represent the remaining daily tado° API requests, with `EXPORTER_COLLECT_RATELIMIT` |
+| weather_solar_intensity                | This represent the solar intensity % outside the house, with `EXPORTER_COLLECT_WEATHER` |
+| weather_outside_temperature            | This represent the temperature outside the house, with `EXPORTER_COLLECT_WEATHER` |
 
 ## Community welcome
 

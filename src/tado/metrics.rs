@@ -1,6 +1,8 @@
 use std::convert::Infallible;
 
-use super::model::{WeatherApiResponse, ZoneStateResponse};
+use super::model::{
+    AirComfortRoomMetric, DeviceMetric, HomeStateApiResponse, WeatherApiResponse, ZoneStateResponse,
+};
 
 use hyper::{header::CONTENT_TYPE, Body, Request, Response};
 use lazy_static::lazy_static;
@@ -72,6 +74,54 @@ lazy_static! {
         "tado_zone_overlay_active",
         "1 if manual control/overlay is active in a specific zone, 0 if following schedule.",
         &["zone", "type"]
+    )
+    .unwrap();
+    pub static ref HOME_PRESENCE: GaugeVec = register_gauge_vec!(
+        "tado_home_presence",
+        "1 if home presence is HOME, 0 if AWAY.",
+        &[]
+    )
+    .unwrap();
+    pub static ref HOME_PRESENCE_LOCKED: GaugeVec = register_gauge_vec!(
+        "tado_home_presence_locked",
+        "1 if home presence is manually locked, 0 otherwise.",
+        &[]
+    )
+    .unwrap();
+    pub static ref DEVICE_BATTERY_LOW: GaugeVec = register_gauge_vec!(
+        "tado_device_battery_low",
+        "1 if device battery is LOW, 0 if NORMAL.",
+        &["zone", "device_type", "device"]
+    )
+    .unwrap();
+    pub static ref DEVICE_CONNECTED: GaugeVec = register_gauge_vec!(
+        "tado_device_connected",
+        "1 if device is connected, 0 otherwise.",
+        &["zone", "device_type", "device"]
+    )
+    .unwrap();
+    pub static ref DEVICE_TEMPERATURE_OFFSET: GaugeVec = register_gauge_vec!(
+        "tado_device_temperature_offset_celsius",
+        "Configured temperature offset in celsius for a device.",
+        &["zone", "device_type", "device"]
+    )
+    .unwrap();
+    pub static ref AIR_COMFORT_TEMPERATURE_LEVEL: GaugeVec = register_gauge_vec!(
+        "tado_air_comfort_temperature_level",
+        "Air comfort temperature level (-1 = COLD, 0 = COMFY, 1 = WARM).",
+        &["zone"]
+    )
+    .unwrap();
+    pub static ref AIR_COMFORT_HUMIDITY_LEVEL: GaugeVec = register_gauge_vec!(
+        "tado_air_comfort_humidity_level",
+        "Air comfort humidity level (-1 = DRY, 0 = COMFY, 1 = HUMID).",
+        &["zone"]
+    )
+    .unwrap();
+    pub static ref API_RATELIMIT_REMAINING: GaugeVec = register_gauge_vec!(
+        "tado_api_ratelimit_remaining",
+        "Remaining daily Tado API requests reported by the ratelimit HTTP header.",
+        &[]
     )
     .unwrap();
 }
@@ -295,6 +345,68 @@ pub fn set_weather(weather_response: Option<WeatherApiResponse>) {
     }
 }
 
+pub fn set_home_state(state: Option<HomeStateApiResponse>) {
+    if let Some(s) = state {
+        let present = if s.presence == "HOME" { 1.0 } else { 0.0 };
+        HOME_PRESENCE.with_label_values::<&str>(&[]).set(present);
+        info!("-> home presence: {} ({})", s.presence, present);
+
+        if let Some(locked) = s.presenceLocked {
+            HOME_PRESENCE_LOCKED
+                .with_label_values::<&str>(&[])
+                .set(if locked { 1.0 } else { 0.0 });
+        }
+    }
+}
+
+pub fn set_devices(devices: Vec<DeviceMetric>) {
+    for dev in devices {
+        let labels = [
+            dev.zone.as_str(),
+            dev.device_type.as_str(),
+            dev.device.as_str(),
+        ];
+        if let Some(conn) = dev.connected {
+            DEVICE_CONNECTED
+                .with_label_values(&labels)
+                .set(if conn { 1.0 } else { 0.0 });
+        }
+        if let Some(low) = dev.battery_low {
+            DEVICE_BATTERY_LOW
+                .with_label_values(&labels)
+                .set(if low { 1.0 } else { 0.0 });
+        }
+        if let Some(offset) = dev.temperature_offset_celsius {
+            DEVICE_TEMPERATURE_OFFSET
+                .with_label_values(&labels)
+                .set(offset);
+        }
+    }
+}
+
+pub fn set_air_comfort(rooms: Vec<AirComfortRoomMetric>) {
+    for r in rooms {
+        if let Some(t) = r.temperature_level {
+            AIR_COMFORT_TEMPERATURE_LEVEL
+                .with_label_values(&[r.zone.as_str()])
+                .set(t);
+        }
+        if let Some(h) = r.humidity_level {
+            AIR_COMFORT_HUMIDITY_LEVEL
+                .with_label_values(&[r.zone.as_str()])
+                .set(h);
+        }
+    }
+}
+
+pub fn set_ratelimit_remaining(remaining: Option<f64>) {
+    if let Some(val) = remaining {
+        API_RATELIMIT_REMAINING
+            .with_label_values::<&str>(&[])
+            .set(val);
+    }
+}
+
 pub async fn renderer(_req: Request<Body>) -> Result<Response<Body>, Infallible> {
     let metrics = prometheus::gather();
     let mut buffer = vec![];
@@ -464,5 +576,69 @@ mod tests {
 
         assert_eq!(solar_intensity_metric.len(), 1);
         assert_eq!(solar_intensity_metric[0].get_gauge().value(), 100.0);
+    }
+
+    #[test]
+    fn test_set_optional_metrics() {
+        set_home_state(Some(HomeStateApiResponse {
+            presence: "HOME".to_string(),
+            presenceLocked: Some(true),
+        }));
+        assert_eq!(HOME_PRESENCE.with_label_values::<&str>(&[]).get(), 1.0);
+        assert_eq!(
+            HOME_PRESENCE_LOCKED.with_label_values::<&str>(&[]).get(),
+            1.0
+        );
+
+        set_devices(vec![DeviceMetric {
+            zone: "Office".to_string(),
+            device_type: "RU04".to_string(),
+            device: "RU04#1".to_string(),
+            connected: Some(true),
+            battery_low: Some(false),
+            temperature_offset_celsius: Some(-0.5),
+        }]);
+        assert_eq!(
+            DEVICE_CONNECTED
+                .with_label_values(&["Office", "RU04", "RU04#1"])
+                .get(),
+            1.0
+        );
+        assert_eq!(
+            DEVICE_BATTERY_LOW
+                .with_label_values(&["Office", "RU04", "RU04#1"])
+                .get(),
+            0.0
+        );
+        assert_eq!(
+            DEVICE_TEMPERATURE_OFFSET
+                .with_label_values(&["Office", "RU04", "RU04#1"])
+                .get(),
+            -0.5
+        );
+
+        set_air_comfort(vec![AirComfortRoomMetric {
+            zone: "Office".to_string(),
+            temperature_level: Some(0.0),
+            humidity_level: Some(-1.0),
+        }]);
+        assert_eq!(
+            AIR_COMFORT_TEMPERATURE_LEVEL
+                .with_label_values(&["Office"])
+                .get(),
+            0.0
+        );
+        assert_eq!(
+            AIR_COMFORT_HUMIDITY_LEVEL
+                .with_label_values(&["Office"])
+                .get(),
+            -1.0
+        );
+
+        set_ratelimit_remaining(Some(850.0));
+        assert_eq!(
+            API_RATELIMIT_REMAINING.with_label_values::<&str>(&[]).get(),
+            850.0
+        );
     }
 }

@@ -76,10 +76,29 @@ impl HomeGeneration {
     }
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone)]
 pub struct ZonesApiResponse {
     pub id: i32,
     pub name: String,
+    #[serde(default)]
+    pub devices: Vec<V2DeviceApiResponse>,
+}
+
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[allow(non_snake_case)]
+pub struct V2DeviceApiResponse {
+    pub deviceType: String,
+    #[serde(default)]
+    pub serialNo: Option<String>,
+    #[serde(default)]
+    pub connectionState: Option<V2ConnectionState>,
+    #[serde(default)]
+    pub batteryState: Option<String>,
+}
+
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct V2ConnectionState {
+    pub value: bool,
 }
 
 #[derive(Deserialize, Debug, PartialEq)]
@@ -177,6 +196,48 @@ pub struct WeatherOutsideTemperatureApiResponse {
     pub celsius: f64,
 }
 
+#[derive(Deserialize, Debug, PartialEq, Eq)]
+#[allow(non_snake_case)]
+pub struct HomeStateApiResponse {
+    pub presence: String,
+    #[serde(default)]
+    pub presenceLocked: Option<bool>,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[allow(non_snake_case)]
+pub struct AirComfortApiResponse {
+    #[serde(default)]
+    pub comfort: Vec<AirComfortRoomApiResponse>,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[allow(non_snake_case)]
+pub struct AirComfortRoomApiResponse {
+    pub roomId: i32,
+    #[serde(default)]
+    pub temperatureLevel: Option<String>,
+    #[serde(default)]
+    pub humidityLevel: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct AirComfortRoomMetric {
+    pub zone: String,
+    pub temperature_level: Option<f64>,
+    pub humidity_level: Option<f64>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct DeviceMetric {
+    pub zone: String,
+    pub device_type: String,
+    pub device: String,
+    pub connected: Option<bool>,
+    pub battery_low: Option<bool>,
+    pub temperature_offset_celsius: Option<f64>,
+}
+
 pub struct ZoneStateResponse {
     pub name: String,
     pub state_response: ZoneStateApiResponse,
@@ -217,6 +278,38 @@ pub struct HopsRoomSetting {
 #[derive(Deserialize, Debug, PartialEq, Eq)]
 pub struct HopsRoomConnection {
     pub state: String,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[allow(non_snake_case)]
+pub struct HopsRoomsAndDevicesApiResponse {
+    #[serde(default)]
+    pub rooms: Vec<HopsRoomDevicesEntry>,
+    #[serde(default)]
+    pub otherDevices: Vec<HopsDeviceApiResponse>,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[allow(non_snake_case)]
+pub struct HopsRoomDevicesEntry {
+    pub roomName: String,
+    #[serde(default)]
+    pub devices: Vec<HopsDeviceApiResponse>,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[allow(non_snake_case)]
+pub struct HopsDeviceApiResponse {
+    #[serde(rename = "type")]
+    pub deviceType: String,
+    #[serde(default)]
+    pub serialNumber: Option<String>,
+    #[serde(default)]
+    pub connection: Option<HopsRoomConnection>,
+    #[serde(default)]
+    pub batteryState: Option<String>,
+    #[serde(default)]
+    pub temperatureOffset: Option<f64>,
 }
 
 fn celsius_to_fahrenheit(celsius: f64) -> f64 {

@@ -74,7 +74,22 @@ fn run_ticker(config: config_loader::Config) {
             }
 
             metrics::set_zones(tado_client.retrieve_zones().await);
-            metrics::set_weather(tado_client.retrieve_weather().await);
+
+            if config.collect.weather {
+                metrics::set_weather(tado_client.retrieve_weather().await);
+            }
+            if config.collect.presence {
+                metrics::set_home_state(tado_client.retrieve_home_state().await);
+            }
+            if config.collect.devices {
+                metrics::set_devices(tado_client.retrieve_devices().await);
+            }
+            if config.collect.air_comfort {
+                metrics::set_air_comfort(tado_client.retrieve_air_comfort().await);
+            }
+            if config.collect.ratelimit {
+                metrics::set_ratelimit_remaining(tado_client.last_ratelimit_remaining());
+            }
         }
     });
 }

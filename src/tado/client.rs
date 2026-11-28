@@ -1,6 +1,8 @@
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
 
@@ -10,9 +12,10 @@ use reqwest;
 
 use super::error::AuthError;
 use super::model::{
-    AuthStartResponse, AuthTokensErrorResponse, AuthTokensResponse, HomeGeneration,
-    HomeInfoApiResponse, HopsRoomApiResponse, MeApiResponse, WeatherApiResponse,
-    ZoneStateApiResponse, ZoneStateResponse, ZonesApiResponse,
+    AirComfortApiResponse, AirComfortRoomMetric, AuthStartResponse, AuthTokensErrorResponse,
+    AuthTokensResponse, DeviceMetric, HomeGeneration, HomeInfoApiResponse, HomeStateApiResponse,
+    HopsRoomApiResponse, HopsRoomsAndDevicesApiResponse, MeApiResponse, V2DeviceApiResponse,
+    WeatherApiResponse, ZoneStateApiResponse, ZoneStateResponse, ZonesApiResponse,
 };
 
 const AUTH_PENDING_MESSAGE: &str = "authorization_pending";
@@ -54,6 +57,44 @@ fn open_private(path: &std::path::Path) -> std::io::Result<fs::File> {
     Ok(file)
 }
 
+fn parse_ratelimit_remaining(header: &str) -> Option<f64> {
+    for part in header.split(';') {
+        let trimmed = part.trim();
+        if let Some(rest) = trimmed.strip_prefix("r=") {
+            if let Ok(val) = rest.trim().parse::<f64>() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+/// Label identifying a device by its position among the devices of the same type,
+/// e.g. `RU02#1`. Serial numbers are not exposed as labels: devices are sorted by
+/// serial number beforehand, so that the position does not depend on the order
+/// of the API response.
+fn device_label(device_type: &str, index: usize) -> String {
+    format!("{}#{}", device_type, index)
+}
+
+fn map_temp_comfort(level: Option<&str>) -> Option<f64> {
+    match level {
+        Some("COLD") => Some(-1.0),
+        Some("COMFY") => Some(0.0),
+        Some("WARM") => Some(1.0),
+        _ => None,
+    }
+}
+
+fn map_humidity_comfort(level: Option<&str>) -> Option<f64> {
+    match level {
+        Some("DRY") => Some(-1.0),
+        Some("COMFY") => Some(0.0),
+        Some("HUMID") => Some(1.0),
+        _ => None,
+    }
+}
+
 pub struct Client {
     http_client: reqwest::Client,
     base_url: reqwest::Url,
@@ -69,6 +110,9 @@ pub struct Client {
 
     home_id: i32,
     home_generation: Option<HomeGeneration>,
+    zone_names: HashMap<i32, String>,
+    last_v2_zones: Vec<ZonesApiResponse>,
+    last_ratelimit_remaining: Mutex<Option<f64>>,
 }
 
 impl Client {
@@ -104,6 +148,9 @@ impl Client {
             tokens_refresh_by: Instant::now(),
             home_id: 0,
             home_generation: None,
+            zone_names: HashMap::new(),
+            last_v2_zones: Vec::new(),
+            last_ratelimit_remaining: Mutex::new(None),
         }
     }
 
@@ -116,6 +163,10 @@ impl Client {
         self.auth_start_url = auth_start_url;
         self.auth_token_url = auth_token_url;
         self
+    }
+
+    pub fn last_ratelimit_remaining(&self) -> Option<f64> {
+        *self.last_ratelimit_remaining.lock().unwrap()
     }
 
     /// Authenticate to the Tado API service.
@@ -277,16 +328,25 @@ impl Client {
             .send()
             .await?;
 
-        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            let rl = resp
-                .headers()
-                .get("ratelimit")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("unknown");
+        if let Some(rl) = resp
+            .headers()
+            .get("ratelimit")
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Some(rem) = parse_ratelimit_remaining(rl) {
+                *self.last_ratelimit_remaining.lock().unwrap() = Some(rem);
+            }
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                warn!(
+                    "Tado API rate limit reached (HTTP 429) on {} (ratelimit: {})",
+                    resp.url().path(),
+                    rl
+                );
+            }
+        } else if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             warn!(
-                "Tado API rate limit reached (HTTP 429) on {} (ratelimit: {})",
-                resp.url().path(),
-                rl
+                "Tado API rate limit reached (HTTP 429) on {}",
+                resp.url().path()
             );
         }
 
@@ -308,6 +368,14 @@ impl Client {
         resp.json::<HomeInfoApiResponse>().await
     }
 
+    async fn home_state(&self) -> Result<HomeStateApiResponse, reqwest::Error> {
+        let endpoint = format!("/api/v2/homes/{}/state", self.home_id);
+        let url = self.base_url.join(&endpoint).unwrap();
+        let resp = self.get(url).await?;
+
+        resp.json::<HomeStateApiResponse>().await
+    }
+
     async fn zones(&mut self) -> Result<Vec<ZonesApiResponse>, reqwest::Error> {
         let endpoint = format!("/api/v2/homes/{}/zones", self.home_id);
         let url = self.base_url.join(&endpoint).unwrap();
@@ -326,6 +394,22 @@ impl Client {
         resp.json::<ZoneStateApiResponse>().await
     }
 
+    async fn v2_devices(&self) -> Result<Vec<V2DeviceApiResponse>, reqwest::Error> {
+        let endpoint = format!("/api/v2/homes/{}/devices", self.home_id);
+        let url = self.base_url.join(&endpoint).unwrap();
+        let resp = self.get(url).await?;
+
+        resp.json::<Vec<V2DeviceApiResponse>>().await
+    }
+
+    async fn air_comfort(&self) -> Result<AirComfortApiResponse, reqwest::Error> {
+        let endpoint = format!("/api/v2/homes/{}/airComfort", self.home_id);
+        let url = self.base_url.join(&endpoint).unwrap();
+        let resp = self.get(url).await?;
+
+        resp.json::<AirComfortApiResponse>().await
+    }
+
     async fn hops_rooms(&self) -> Result<Vec<HopsRoomApiResponse>, reqwest::Error> {
         let endpoint = format!("homes/{}/rooms", self.home_id);
         let url = self.hops_url.join(&endpoint).unwrap();
@@ -333,6 +417,16 @@ impl Client {
         let resp = self.get(url).await?;
 
         resp.json::<Vec<HopsRoomApiResponse>>().await
+    }
+
+    async fn hops_rooms_and_devices(
+        &self,
+    ) -> Result<HopsRoomsAndDevicesApiResponse, reqwest::Error> {
+        let endpoint = format!("homes/{}/roomsAndDevices", self.home_id);
+        let url = self.hops_url.join(&endpoint).unwrap();
+        let resp = self.get(url).await?;
+
+        resp.json::<HopsRoomsAndDevicesApiResponse>().await
     }
 
     async fn weather(&self) -> Result<WeatherApiResponse, reqwest::Error> {
@@ -431,6 +525,12 @@ impl Client {
             }
         };
 
+        self.zone_names.clear();
+        for z in &zones_response {
+            self.zone_names.insert(z.id, z.name.clone());
+        }
+        self.last_v2_zones = zones_response.clone();
+
         let mut response = Vec::<ZoneStateResponse>::new();
 
         for zone in zones_response {
@@ -469,6 +569,158 @@ impl Client {
         };
 
         Some(weather_response)
+    }
+
+    pub async fn retrieve_home_state(&mut self) -> Option<HomeStateApiResponse> {
+        if !self.ensure_home_discovered().await {
+            return None;
+        }
+
+        match self.home_state().await {
+            Ok(state) => Some(state),
+            Err(e) => {
+                error!("unable to retrieve home state: {}", e);
+                None
+            }
+        }
+    }
+
+    pub async fn retrieve_devices(&mut self) -> Vec<DeviceMetric> {
+        if !self.ensure_home_discovered().await {
+            return Vec::new();
+        }
+
+        if self.home_generation == Some(HomeGeneration::LineX) {
+            let data = match self.hops_rooms_and_devices().await {
+                Ok(d) => d,
+                Err(e) => {
+                    error!("unable to retrieve Tado X roomsAndDevices: {}", e);
+                    return Vec::new();
+                }
+            };
+
+            let mut out = Vec::new();
+            for mut room in data.rooms {
+                room.devices
+                    .sort_by(|a, b| a.serialNumber.cmp(&b.serialNumber));
+                let mut type_counts: HashMap<String, usize> = HashMap::new();
+                for dev in room.devices {
+                    let count = type_counts.entry(dev.deviceType.clone()).or_insert(0);
+                    *count += 1;
+                    out.push(DeviceMetric {
+                        zone: room.roomName.clone(),
+                        device: device_label(&dev.deviceType, *count),
+                        device_type: dev.deviceType,
+                        connected: dev.connection.map(|c| c.state == "CONNECTED"),
+                        battery_low: dev.batteryState.as_deref().map(|b| b != "NORMAL"),
+                        temperature_offset_celsius: dev.temperatureOffset,
+                    });
+                }
+            }
+            let mut other_devices = data.otherDevices;
+            other_devices.sort_by(|a, b| a.serialNumber.cmp(&b.serialNumber));
+            let mut other_counts: HashMap<String, usize> = HashMap::new();
+            for dev in other_devices {
+                let count = other_counts.entry(dev.deviceType.clone()).or_insert(0);
+                *count += 1;
+                out.push(DeviceMetric {
+                    zone: "bridge".to_string(),
+                    device: device_label(&dev.deviceType, *count),
+                    device_type: dev.deviceType,
+                    connected: dev.connection.map(|c| c.state == "CONNECTED"),
+                    battery_low: dev.batteryState.as_deref().map(|b| b != "NORMAL"),
+                    temperature_offset_celsius: dev.temperatureOffset,
+                });
+            }
+            return out;
+        }
+
+        // V3+ flow: zone devices from cached /zones + unassigned/bridge devices from /devices
+        let mut out = Vec::new();
+        let mut seen_serials: HashSet<String> = HashSet::new();
+        for zone in &self.last_v2_zones {
+            let mut devices: Vec<&V2DeviceApiResponse> = zone.devices.iter().collect();
+            devices.sort_by(|a, b| a.serialNo.cmp(&b.serialNo));
+            let mut type_counts: HashMap<String, usize> = HashMap::new();
+            for dev in devices {
+                if let Some(serial) = &dev.serialNo {
+                    seen_serials.insert(serial.clone());
+                }
+                let count = type_counts.entry(dev.deviceType.clone()).or_insert(0);
+                *count += 1;
+                out.push(DeviceMetric {
+                    zone: zone.name.clone(),
+                    device: device_label(&dev.deviceType, *count),
+                    device_type: dev.deviceType.clone(),
+                    connected: dev.connectionState.as_ref().map(|c| c.value),
+                    battery_low: dev.batteryState.as_deref().map(|b| b != "NORMAL"),
+                    temperature_offset_celsius: None,
+                });
+            }
+        }
+
+        match self.v2_devices().await {
+            Ok(mut devices) => {
+                devices.sort_by(|a, b| a.serialNo.cmp(&b.serialNo));
+                let mut other_counts: HashMap<String, usize> = HashMap::new();
+                for dev in devices {
+                    if let Some(serial) = &dev.serialNo {
+                        if seen_serials.contains(serial) {
+                            continue;
+                        }
+                    }
+                    let count = other_counts.entry(dev.deviceType.clone()).or_insert(0);
+                    *count += 1;
+                    out.push(DeviceMetric {
+                        zone: "bridge".to_string(),
+                        device: device_label(&dev.deviceType, *count),
+                        device_type: dev.deviceType,
+                        connected: dev.connectionState.map(|c| c.value),
+                        battery_low: dev.batteryState.as_deref().map(|b| b != "NORMAL"),
+                        temperature_offset_celsius: None,
+                    });
+                }
+            }
+            Err(e) => {
+                error!("unable to retrieve V3+ home devices: {}", e);
+            }
+        }
+
+        out
+    }
+
+    pub async fn retrieve_air_comfort(&mut self) -> Vec<AirComfortRoomMetric> {
+        if !self.ensure_home_discovered().await {
+            return Vec::new();
+        }
+
+        if self.home_generation == Some(HomeGeneration::LineX) {
+            return Vec::new();
+        }
+
+        let resp = match self.air_comfort().await {
+            Ok(r) => r,
+            Err(e) => {
+                error!("unable to retrieve air comfort: {}", e);
+                return Vec::new();
+            }
+        };
+
+        resp.comfort
+            .into_iter()
+            .map(|c| {
+                let zone = self
+                    .zone_names
+                    .get(&c.roomId)
+                    .cloned()
+                    .unwrap_or_else(|| format!("zone_{}", c.roomId));
+                AirComfortRoomMetric {
+                    zone,
+                    temperature_level: map_temp_comfort(c.temperatureLevel.as_deref()),
+                    humidity_level: map_humidity_comfort(c.humidityLevel.as_deref()),
+                }
+            })
+            .collect()
     }
 
     /// Set the API access tokens to use, manage related metadata and persist them if configured.
@@ -806,7 +1058,7 @@ mod tests {
     }
 
     #[actix_rt::test]
-    async fn test_retrieve_zones_tado_x_line_x() {
+    async fn test_retrieve_zones_and_devices_tado_x_line_x() {
         let mock_v2 = MockServer::start().await;
         let mock_hops = MockServer::start().await;
 
@@ -814,6 +1066,7 @@ mod tests {
             .and(path("/api/v2/me"))
             .respond_with(
                 ResponseTemplate::new(200)
+                    .insert_header("ratelimit", "\"perday\";r=19500")
                     .set_body_raw(r#"{"homes":[{"id":1001}]}"#, "application/json"),
             )
             .mount(&mock_v2)
@@ -859,6 +1112,43 @@ mod tests {
                         "manualControlTermination": null
                     }
                 ]"#,
+                "application/json",
+            ))
+            .mount(&mock_hops)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/homes/1001/roomsAndDevices"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{
+                    "rooms": [
+                        {
+                            "roomName": "Living Room",
+                            "devices": [
+                                {
+                                    "type": "RU04",
+                                    "serialNumber": "RU0000000002",
+                                    "connection": {"state": "CONNECTED"},
+                                    "batteryState": "NORMAL",
+                                    "temperatureOffset": 0.0
+                                },
+                                {
+                                    "type": "RU04",
+                                    "serialNumber": "RU0000000001",
+                                    "connection": {"state": "CONNECTED"},
+                                    "batteryState": "LOW",
+                                    "temperatureOffset": -0.5
+                                }
+                            ]
+                        }
+                    ],
+                    "otherDevices": [
+                        {
+                            "type": "IB02",
+                            "connection": {"state": "CONNECTED"}
+                        }
+                    ]
+                }"#,
                 "application/json",
             ))
             .mount(&mock_hops)
@@ -917,10 +1207,28 @@ mod tests {
                 state: "DISCONNECTED".to_string()
             })
         );
+        assert_eq!(client.last_ratelimit_remaining(), Some(19500.0));
+
+        let devices = client.retrieve_devices().await;
+        assert_eq!(devices.len(), 3);
+        // Devices are numbered by serial number, whatever the API order, and the
+        // serial number itself is never exposed.
+        assert_eq!(devices[0].zone, "Living Room");
+        assert_eq!(devices[0].device, "RU04#1");
+        assert_eq!(devices[0].battery_low, Some(true));
+        assert_eq!(devices[0].temperature_offset_celsius, Some(-0.5));
+        assert_eq!(devices[1].device, "RU04#2");
+        assert_eq!(devices[1].battery_low, Some(false));
+        assert_eq!(devices[2].zone, "bridge");
+        assert_eq!(devices[2].device, "IB02#1");
+        assert_eq!(devices[2].connected, Some(true));
+
+        // Air comfort is not queried on LineX
+        assert!(client.retrieve_air_comfort().await.is_empty());
     }
 
     #[actix_rt::test]
-    async fn test_retrieve_zones_v3_pre_line_x() {
+    async fn test_retrieve_v3_presence_devices_and_air_comfort() {
         let mock_v2 = MockServer::start().await;
         let mock_hops = MockServer::start().await;
 
@@ -944,10 +1252,10 @@ mod tests {
 
         Mock::given(method("GET"))
             .and(path("/api/v2/homes/2002/zones"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_raw(r#"[{"id":1,"name":"Hall"}]"#, "application/json"),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"[{"id":1,"name":"Hall","devices":[{"deviceType":"RU02","serialNo":"TEST0001","connectionState":{"value":true},"batteryState":"NORMAL"}]}]"#,
+                "application/json",
+            ))
             .mount(&mock_v2)
             .await;
 
@@ -966,6 +1274,37 @@ mod tests {
             .mount(&mock_v2)
             .await;
 
+        Mock::given(method("GET"))
+            .and(path("/api/v2/homes/2002/state"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("ratelimit", "\"perday\";r=720")
+                    .set_body_raw(
+                        r#"{"presence":"HOME","presenceLocked":true}"#,
+                        "application/json",
+                    ),
+            )
+            .mount(&mock_v2)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v2/homes/2002/devices"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"[{"deviceType":"IB01","serialNo":"TESTBRIDGE","connectionState":{"value":true}},{"deviceType":"RU02","serialNo":"TEST0001","connectionState":{"value":true},"batteryState":"NORMAL"}]"#,
+                "application/json",
+            ))
+            .mount(&mock_v2)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v2/homes/2002/airComfort"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"comfort":[{"roomId":1,"temperatureLevel":"COLD","humidityLevel":"COMFY"}]}"#,
+                "application/json",
+            ))
+            .mount(&mock_v2)
+            .await;
+
         let mut client = Client::with_base_urls(
             mock_v2.uri().parse().unwrap(),
             mock_hops.uri().parse().unwrap(),
@@ -977,6 +1316,25 @@ mod tests {
         assert_eq!(zones.len(), 1);
         assert_eq!(zones[0].name, "Hall");
         assert_eq!(zones[0].state_response.setting.deviceType, "HEATING");
+
+        let state = client.retrieve_home_state().await.unwrap();
+        assert_eq!(state.presence, "HOME");
+        assert_eq!(state.presenceLocked, Some(true));
+        assert_eq!(client.last_ratelimit_remaining(), Some(720.0));
+
+        let devices = client.retrieve_devices().await;
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].zone, "Hall");
+        assert_eq!(devices[0].device, "RU02#1");
+        assert_eq!(devices[0].battery_low, Some(false));
+        assert_eq!(devices[1].zone, "bridge");
+        assert_eq!(devices[1].connected, Some(true));
+
+        let comfort = client.retrieve_air_comfort().await;
+        assert_eq!(comfort.len(), 1);
+        assert_eq!(comfort[0].zone, "Hall");
+        assert_eq!(comfort[0].temperature_level, Some(-1.0));
+        assert_eq!(comfort[0].humidity_level, Some(0.0));
     }
 
     #[actix_rt::test]
@@ -1055,6 +1413,7 @@ mod tests {
 
         let zones = client.retrieve_zones().await;
         assert!(zones.is_empty());
+        assert_eq!(client.last_ratelimit_remaining(), Some(0.0));
     }
 
     #[actix_rt::test]
