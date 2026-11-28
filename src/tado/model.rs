@@ -1,6 +1,8 @@
-use serde_derive::Deserialize;
+use std::fmt;
 
-#[derive(Deserialize, Debug)]
+use serde_derive::{Deserialize, Serialize};
+
+#[derive(Deserialize)]
 pub struct AuthStartResponse {
     pub device_code: String,
     pub expires_in: u64,
@@ -8,16 +10,40 @@ pub struct AuthStartResponse {
     pub verification_uri_complete: String,
 }
 
+impl fmt::Debug for AuthStartResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthStartResponse")
+            .field("device_code", &"<redacted>")
+            .field("expires_in", &self.expires_in)
+            .field("interval", &self.interval)
+            .field("verification_uri_complete", &self.verification_uri_complete)
+            .finish()
+    }
+}
+
 #[derive(Deserialize, Debug)]
 pub struct AuthTokensErrorResponse {
     pub error: String,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Serialize)]
 pub struct AuthTokensResponse {
     pub access_token: String,
     pub expires_in: u64,
     pub refresh_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+}
+
+impl fmt::Debug for AuthTokensResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthTokensResponse")
+            .field("access_token", &"<redacted>")
+            .field("expires_in", &self.expires_in)
+            .field("refresh_token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 #[derive(Deserialize, Debug)]
