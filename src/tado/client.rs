@@ -34,6 +34,26 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Open a file for writing that only its owner can read, as it holds API credentials.
+fn open_private(path: &std::path::Path) -> std::io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Applied on creation, so the file is never readable by others, even briefly.
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        // Also tighten a file that already existed with wider permissions.
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 pub struct Client {
     http_client: reqwest::Client,
     base_url: reqwest::Url,
@@ -100,10 +120,14 @@ impl Client {
 
     /// Authenticate to the Tado API service.
     ///
-    /// If `token_file` is configured and contains valid tokens, refreshes or reuses them
-    /// before falling back to the OAuth2 device code grant flow.
+    /// The authentication processes uses the oauth2 device code grant flow as required by Tado
+    /// <https://support.tado.com/en/articles/8565472-how-do-i-authenticate-to-access-the-rest-api>.
+    /// The user has to approve the login by visiting the URL written to the logs.
+    ///
+    /// If `token_file` is configured and contains valid tokens, they are reused (and refreshed
+    /// if needed) before falling back to the device code grant flow.
     pub async fn authenticate(&mut self) -> Result<(), AuthError> {
-        if self.load_tokens()? {
+        if self.load_tokens() {
             match self.refresh_authentication().await {
                 Ok(()) => {
                     info!("Authenticated using persisted tokens");
@@ -141,21 +165,33 @@ impl Client {
         Ok(())
     }
 
-    fn load_tokens(&mut self) -> Result<bool, AuthError> {
+    /// Load persisted tokens, if any. Any problem with the file only falls back to the
+    /// device code grant flow, so that the exporter never gets stuck on it.
+    fn load_tokens(&mut self) -> bool {
         let path = match &self.token_file {
             Some(p) if p.exists() => p.clone(),
-            _ => return Ok(false),
+            _ => return false,
         };
 
-        let contents = fs::read_to_string(&path)?;
+        let contents = match fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(e) => {
+                warn!(
+                    "Unable to read persisted tokens from {}: {}",
+                    path.display(),
+                    e
+                );
+                return false;
+            }
+        };
         if contents.trim().is_empty() {
-            return Ok(false);
+            return false;
         }
 
         match serde_json::from_str::<AuthTokensResponse>(&contents) {
             Ok(tokens) => {
                 if tokens.access_token.is_empty() && tokens.refresh_token.is_empty() {
-                    return Ok(false);
+                    return false;
                 }
                 let now = now_unix_secs();
                 let remaining = tokens
@@ -165,7 +201,7 @@ impl Client {
                 self.tokens = tokens;
                 self.tokens_refresh_by = Instant::now() + Duration::from_secs(remaining);
                 info!("Loaded persisted tokens from {}", path.display());
-                Ok(true)
+                true
             }
             Err(e) => {
                 warn!(
@@ -173,7 +209,7 @@ impl Client {
                     path.display(),
                     e
                 );
-                Ok(false)
+                false
             }
         }
     }
@@ -203,16 +239,7 @@ impl Client {
         // Prefer atomic temp file + rename, with safe in-place fallback for Docker file bind mounts.
         let tmp_path = path.with_extension("json.tmp");
         let write_atomic = (|| -> std::io::Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp_path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            }
+            let mut file = open_private(&tmp_path)?;
             file.write_all(payload.as_bytes())?;
             file.sync_all()?;
             fs::rename(&tmp_path, path)?;
@@ -222,16 +249,7 @@ impl Client {
         if let Err(atomic_err) = write_atomic {
             let _ = fs::remove_file(&tmp_path);
             let write_inplace = (|| -> std::io::Result<()> {
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(path)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-                }
+                let mut file = open_private(path)?;
                 file.write_all(payload.as_bytes())?;
                 file.sync_all()?;
                 Ok(())
@@ -453,8 +471,9 @@ impl Client {
         Some(weather_response)
     }
 
-    /// Set the API access tokens to use, update expiry metadata, and persist if configured.
+    /// Set the API access tokens to use, manage related metadata and persist them if configured.
     fn set_tokens(&mut self, mut tokens: AuthTokensResponse) {
+        // Reduce the tokens validity slightly to refresh before they expire.
         let expires_in = tokens.expires_in.saturating_sub(10);
         tokens.expires_at = Some(now_unix_secs() + tokens.expires_in);
         self.tokens = tokens;
@@ -854,10 +873,50 @@ mod tests {
         let zones = client.retrieve_zones().await;
         assert_eq!(client.home_generation, Some(HomeGeneration::LineX));
         assert_eq!(zones.len(), 2);
+
         assert_eq!(zones[0].name, "Living Room");
         assert_eq!(zones[0].state_response.setting.deviceType, "HEATING");
+        assert_eq!(zones[0].state_response.setting.power.as_deref(), Some("ON"));
+        assert_eq!(
+            zones[0].state_response.setting.temperature,
+            Some(ZoneStateSettingTemperatureApiResponse {
+                celsius: 21.5,
+                fahrenheit: 70.7
+            })
+        );
+        assert_eq!(
+            zones[0].state_response.sensorDataPoints.insideTemperature,
+            Some(SensorDataPointsInsideTemperatureApiResponse {
+                celsius: 20.0,
+                fahrenheit: 68.0
+            })
+        );
+        assert_eq!(
+            zones[0].state_response.link,
+            Some(ZoneStateLinkApiResponse {
+                state: "ONLINE".to_string()
+            })
+        );
+        assert_eq!(
+            zones[0].state_response.overlayType.as_deref(),
+            Some("MANUAL")
+        );
+        assert!(zones[0].state_response.openWindow.is_none());
+
         assert_eq!(zones[1].name, "Bedroom");
+        assert_eq!(
+            zones[1].state_response.setting.power.as_deref(),
+            Some("OFF")
+        );
+        assert!(zones[1].state_response.setting.temperature.is_none());
         assert!(zones[1].state_response.openWindow.is_some());
+        assert!(zones[1].state_response.overlayType.is_none());
+        assert_eq!(
+            zones[1].state_response.link,
+            Some(ZoneStateLinkApiResponse {
+                state: "DISCONNECTED".to_string()
+            })
+        );
     }
 
     #[actix_rt::test]
@@ -917,6 +976,7 @@ mod tests {
         assert_eq!(client.home_generation, Some(HomeGeneration::PreLineX));
         assert_eq!(zones.len(), 1);
         assert_eq!(zones[0].name, "Hall");
+        assert_eq!(zones[0].state_response.setting.deviceType, "HEATING");
     }
 
     #[actix_rt::test]
@@ -1022,5 +1082,34 @@ mod tests {
         // A transient error must not lock the home into a guessed generation.
         assert!(client.retrieve_zones().await.is_empty());
         assert_eq!(client.home_generation, None);
+    }
+
+    #[actix_rt::test]
+    async fn test_unusable_token_file_falls_back_to_device_flow() {
+        let mock_auth = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/oauth2/device_authorize"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&mock_auth)
+            .await;
+
+        // A directory cannot be read as a token file.
+        let token_path = std::env::temp_dir();
+
+        let auth_start = format!("{}/oauth2/device_authorize", mock_auth.uri())
+            .parse()
+            .unwrap();
+        let auth_token = format!("{}/oauth2/token", mock_auth.uri()).parse().unwrap();
+
+        let mut client =
+            Client::with_base_url(mock_auth.uri().parse().unwrap(), "test-client".to_string())
+                .with_token_file(Some(token_path.to_string_lossy().to_string()))
+                .with_auth_urls(auth_start, auth_token);
+
+        // The device code grant flow is attempted instead of failing on the file.
+        assert!(!client.load_tokens());
+        assert!(client.authenticate().await.is_err());
+        assert_eq!(mock_auth.received_requests().await.unwrap().len(), 1);
     }
 }

@@ -11,9 +11,6 @@ pub enum AuthError {
 
     /// Unexpected status from the Auth API.
     UnexpectedStatus(StatusCode, Url),
-
-    /// Token file persistence error.
-    Io(std::io::Error),
 }
 
 impl std::fmt::Display for AuthError {
@@ -24,7 +21,6 @@ impl std::fmt::Display for AuthError {
             AuthError::UnexpectedStatus(status, url) => {
                 write!(f, "unexpected auth API status {} for URL {}", status, url)
             }
-            AuthError::Io(inner) => write!(f, "token file I/O error: {}", inner),
         }
     }
 }
@@ -33,7 +29,6 @@ impl std::error::Error for AuthError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             AuthError::Http(ref inner) => Some(inner),
-            AuthError::Io(ref inner) => Some(inner),
             AuthError::Timeout => None,
             AuthError::UnexpectedStatus(_, _) => None,
         }
@@ -43,11 +38,5 @@ impl std::error::Error for AuthError {
 impl From<HttpError> for AuthError {
     fn from(value: HttpError) -> Self {
         AuthError::Http(value)
-    }
-}
-
-impl From<std::io::Error> for AuthError {
-    fn from(value: std::io::Error) -> Self {
-        AuthError::Io(value)
     }
 }

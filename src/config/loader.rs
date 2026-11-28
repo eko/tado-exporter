@@ -46,22 +46,28 @@ mod tests {
 
     #[test]
     fn test_config_load() {
+        // Given no env variable are set
         env::remove_var("EXPORTER_TICKER");
         env::remove_var("EXPORTER_CLIENT_ID");
         env::remove_var("EXPORTER_TOKEN_FILE");
 
+        // when
         let config = load();
 
+        // then we should load default values
         assert_eq!(config.ticker, 10);
         assert_eq!(config.client_id, "1bb50063-6b0c-4d11-bd99-387f4a91cc46");
         assert_eq!(config.token_file, None);
 
+        // given the following environment variable values
         env::set_var("EXPORTER_TICKER", "30");
         env::set_var("EXPORTER_CLIENT_ID", "client-123");
         env::set_var("EXPORTER_TOKEN_FILE", "/tmp/tado-tokens.json");
 
+        // when
         let config = load();
 
+        // then we should have these values set
         assert_eq!(config.ticker, 30);
         assert_eq!(config.client_id, "client-123");
         assert_eq!(config.token_file.as_deref(), Some("/tmp/tado-tokens.json"));
