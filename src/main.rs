@@ -6,7 +6,7 @@ mod tado;
 
 use env_logger::{Builder as LoggerBuilder, Env};
 use hyper::{service::make_service_fn, service::service_fn, Server};
-use log::{error, info};
+use log::{error, info, warn};
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -40,10 +40,23 @@ async fn main() {
 
 fn run_ticker(config: config_loader::Config) {
     tokio::spawn(async move {
-        let mut tado_client = TadoClient::new(config.client_id);
-        if let Err(e) = tado_client.authenticate().await {
-            error!("unable to authenticate: {}", e);
-            return;
+        let mut tado_client = TadoClient::new(config.client_id).with_token_file(config.token_file);
+
+        let mut retry_delay = Duration::from_secs(5);
+        let max_retry_delay = Duration::from_secs(60);
+        loop {
+            match tado_client.authenticate().await {
+                Ok(()) => break,
+                Err(e) => {
+                    warn!(
+                        "unable to authenticate ({}); retrying in {}s...",
+                        e,
+                        retry_delay.as_secs()
+                    );
+                    tokio::time::sleep(retry_delay).await;
+                    retry_delay = std::cmp::min(retry_delay * 2, max_retry_delay);
+                }
+            }
         }
 
         info!("waiting for the first tick in {} seconds...", config.ticker);

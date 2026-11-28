@@ -1,2 +1,7 @@
 /target
 **/*.rs.bk
+.env
+.env.*
+tokens*.json
+*.om
+*.log

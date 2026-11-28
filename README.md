@@ -2,7 +2,7 @@
 
 [![Push on branch](https://github.com/eko/tado-exporter/actions/workflows/master.yml/badge.svg)](https://github.com/eko/tado-exporter/actions/workflows/master.yml)
 
-This is a Prometheus exporter for [tado°](https://www.tado.com/) thermostatic handles.
+This is a Prometheus exporter for [tado°](https://www.tado.com/) thermostatic handles. Both tado° V3/V3+ and tado° X homes are supported, the generation is detected automatically.
 
 ![Grafana dashboard](https://raw.githubusercontent.com/eko/tado-exporter/master/misc/screenshot.jpg)
 
@@ -38,8 +38,12 @@ You can run it using the following example and pass configuration environment va
 ```
 $ docker run \
   -p '9898:9898' \
+  -v ./tado-data:/data \
+  -e EXPORTER_TOKEN_FILE=/data/tokens.json \
   ekofr/tado-exporter:latest
 ```
+
+The volume is only needed to keep the tokens across restarts (see `EXPORTER_TOKEN_FILE` below). Mount a directory rather than a single file, so that the token file can be replaced atomically.
 
 ### From sources
 
@@ -72,7 +76,7 @@ Client ID: 1bb50063-6b0c-4d11-bd99-387f4a91cc46
 ...
 ```
 
-At this point you will need to visit the provided URL (in this case, `https://login.tado.com/oauth2/device?user_code=PTZ9BQ`) in your browser and login to authorise the exporter on your behalf. Tokens are only kept in memory, so this step has to be repeated every time the exporter starts.
+At this point you will need to visit the provided URL (in this case, `https://login.tado.com/oauth2/device?user_code=PTZ9BQ`) in your browser and login to authorise the exporter on your behalf. By default, tokens are only kept in memory, so this step has to be repeated every time the exporter starts. If `EXPORTER_TOKEN_FILE` is set, they are saved to that file (readable only by its owner) and reused on the next start. This file grants access to your tado° account: keep it private.
 
 Once that is done, then exporting should begin:
 
@@ -100,6 +104,7 @@ scrape_configs:
 |:----------------------------:|--------------------------------------------------------------------------------------------|
 | EXPORTER_CLIENT_ID     | Optional. This represent the OAuth2 client ID used to authenticate, default value should be kept |
 | EXPORTER_TICKER        | Optional (default: 10). This represent the number of seconds the exporter will look for new data |
+| EXPORTER_TOKEN_FILE    | Optional. Path of a file to persist the OAuth2 tokens across restarts, kept in memory only when unset |
 | RUST_LOG               | Optional (default: info). This describes the log level (see https://docs.rs/env_logger/)         |
 
 ## Available Prometheus metrics
@@ -113,6 +118,8 @@ scrape_configs:
 | tado_sensor_temperature_value          | This represent the current temperature detected by sensor in a zone              |
 | tado_sensor_humidity_percentage        | This represent the current humidity % detected by sensor in a zone               |
 | tado_sensor_window_opened              | This represent whether an open window is detected (1.0) or not (0.0) in a zone   |
+| tado_zone_connection_state             | This represent whether a zone is connected (1.0) or not (0.0)                    |
+| tado_zone_overlay_active               | This represent whether a manual overlay is active (1.0) or the schedule is followed (0.0) in a zone |
 | weather_solar_intensity                | This represent the solar intensity % outside the house                           |
 | weather_outside_temperature            | This represent the temperature outside the house                                 |
 
